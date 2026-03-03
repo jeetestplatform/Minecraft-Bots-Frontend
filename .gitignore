@@ -1,0 +1,5 @@
+dist/
+npm-debug.log*
+yarn-*.log*
+.DS_Store
+Thumbs.db

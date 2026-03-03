@@ -1,0 +1,125 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>MC Bots Manager</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 20px; }
+      .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; flex-wrap: wrap; }
+      .logs { border: 1px solid #ccc; padding: 8px; height: 200px; overflow: auto; background: #111; color: #0f0; font-family: monospace; }
+      button { padding: 6px 10px; }
+      .status { min-width: 120px; display: inline-block; }
+      .cfg { margin: 10px 0; }
+      .cfg input { width: 320px; }
+    </style>
+    <script src="./config.js"></script>
+  </head>
+  <body>
+    <h1>Minecraft Bots</h1>
+    <div class="cfg">
+      <label>Backend API URL: <input id="api-input" placeholder="https://your-backend.onrender.com" /></label>
+      <button id="set-api">Set</button>
+      <div>Active API: <code id="api-url"></code></div>
+    </div>
+    <div id="bots"></div>
+
+    <script>
+      // Support runtime override for easier manual testing
+      function getAPI() {
+        const saved = sessionStorage.getItem('API_URL');
+        return (saved || window.API_URL || '').replace(/\/$/, '');
+      }
+      function setAPI(v) {
+        sessionStorage.setItem('API_URL', v);
+        document.getElementById('api-url').textContent = v || '(not set)';
+      }
+      setAPI(getAPI());
+      document.getElementById('api-input').value = getAPI();
+      document.getElementById('set-api').onclick = () => setAPI(document.getElementById('api-input').value.trim());
+
+      async function fetchBots() {
+        const API = getAPI();
+        const res = await fetch(API + '/bots');
+        if (!res.ok) throw new Error('Failed to load bots: ' + res.status);
+        return res.json();
+      }
+
+      function wsURL(id) {
+        const API = getAPI();
+        const u = new URL(API);
+        const proto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+        return `${proto}//${u.host}/logs?id=${encodeURIComponent(id)}`;
+      }
+
+      async function render() {
+        const root = document.getElementById('bots');
+        root.innerHTML = 'Loading...';
+        let bots;
+        try {
+          bots = await fetchBots();
+        } catch (e) {
+          root.innerHTML = 'Failed to load bots. Set API URL above or check backend deployment.';
+          console.error(e);
+          return;
+        }
+        root.innerHTML = '';
+        bots.forEach(b => {
+          const div = document.createElement('div');
+          div.className = 'row';
+          div.innerHTML = `
+            <strong>${b.label}</strong> <code>${b.id}</code>
+            <span class="status">Status: <b>${b.status}</b></span>
+            <button data-act="spawn">Spawn</button>
+            <button data-act="stop">Stop</button>
+          `;
+          const logs = document.createElement('div');
+          logs.className = 'logs';
+          logs.textContent = '';
+          root.appendChild(div);
+          root.appendChild(logs);
+
+          const API = getAPI();
+          const openWS = () => {
+            if (!API) return;
+            try {
+              const s = new WebSocket(wsURL(b.id));
+              s.onmessage = ev => {
+                try {
+                  const { line } = JSON.parse(ev.data);
+                  logs.textContent += line;
+                  logs.scrollTop = logs.scrollHeight;
+                } catch (_) {}
+              };
+              s.onclose = () => setTimeout(openWS, 2000);
+            } catch (e) {
+              console.error('WS error', e);
+            }
+          };
+          openWS();
+
+          div.addEventListener('click', async (e) => {
+            const btn = e.target.closest('button');
+            if (!btn) return;
+            const API = getAPI();
+            if (!API) return alert('API_URL not set');
+            btn.disabled = true;
+            try {
+              if (btn.dataset.act === 'spawn') {
+                await fetch(API + `/bots/${b.id}/spawn`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}) });
+              } else {
+                await fetch(API + `/bots/${b.id}/stop`, { method: 'POST' });
+              }
+            } catch (e) {
+              alert('Request failed: ' + e.message);
+            } finally {
+              btn.disabled = false;
+              render();
+            }
+          });
+        });
+      }
+      render();
+    </script>
+  </body>
+</html>
