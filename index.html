@@ -9,6 +9,7 @@
       .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; flex-wrap: wrap; }
       .logs { border: 1px solid #ccc; padding: 8px; height: 200px; overflow: auto; background: #111; color: #0f0; font-family: monospace; }
       button { padding: 6px 10px; }
+      button:disabled { opacity: 0.5; cursor: not-allowed; }
       .status { min-width: 120px; display: inline-block; }
       .cfg { margin: 10px 0; }
       .cfg input { width: 320px; }
@@ -25,25 +26,32 @@
     <div id="bots"></div>
 
     <script>
-      // Support runtime override for easier manual testing
+      // Use localStorage so the URL persists across page refreshes and sessions.
+      // Falls back to window.API_URL (set by config.js / Render build env).
       function getAPI() {
-        const saved = sessionStorage.getItem('API_URL');
+        const saved = localStorage.getItem('API_URL');
         return (saved || window.API_URL || '').replace(/\/$/, '');
       }
       function setAPI(v) {
-        sessionStorage.setItem('API_URL', v);
+        v = v.trim();
+        if (v) {
+          localStorage.setItem('API_URL', v);
+        } else {
+          localStorage.removeItem('API_URL');
+        }
         document.getElementById('api-url').textContent = v || '(not set)';
+        document.getElementById('api-input').value = v;
       }
-      setAPI(getAPI());
-      document.getElementById('api-input').value = getAPI();
-      document.getElementById('set-api').onclick = () => setAPI(document.getElementById('api-input').value.trim());
 
-      async function fetchBots() {
-        const API = getAPI();
-        const res = await fetch(API + '/bots');
-        if (!res.ok) throw new Error('Failed to load bots: ' + res.status);
-        return res.json();
-      }
+      // Initialise display from persisted value
+      setAPI(getAPI());
+
+      document.getElementById('set-api').onclick = () => {
+        const newURL = document.getElementById('api-input').value.trim();
+        setAPI(newURL);
+        // Re-render with new API URL
+        renderBots();
+      };
 
       function wsURL(id) {
         const API = getAPI();
@@ -52,74 +60,156 @@
         return `${proto}//${u.host}/logs?id=${encodeURIComponent(id)}`;
       }
 
-      async function render() {
+      async function fetchBots() {
+        const API = getAPI();
+        if (!API) throw new Error('API URL not set');
+        const res = await fetch(API + '/bots');
+        if (!res.ok) throw new Error('Failed to load bots: ' + res.status);
+        return res.json();
+      }
+
+      // Track open WebSocket connections so we don't duplicate them
+      const openSockets = new Map(); // id -> WebSocket
+
+      function openWS(id, logsEl) {
+        // Don't open a second socket for the same bot
+        if (openSockets.has(id)) return;
+        const API = getAPI();
+        if (!API) return;
+
+        function connect() {
+          try {
+            const s = new WebSocket(wsURL(id));
+            openSockets.set(id, s);
+
+            s.onmessage = ev => {
+              try {
+                const { line } = JSON.parse(ev.data);
+                logsEl.textContent += line;
+                logsEl.scrollTop = logsEl.scrollHeight;
+              } catch (_) {}
+            };
+
+            s.onclose = () => {
+              openSockets.delete(id);
+              // Reconnect after 3 seconds
+              setTimeout(() => connect(), 3000);
+            };
+
+            s.onerror = (err) => {
+              console.error('WS error for', id, err);
+              s.close();
+            };
+
+            // Client-side keepalive: send a ping message every 25s
+            // (server sends WS pings too; this guards against browser-side timeouts)
+            const pingInterval = setInterval(() => {
+              if (s.readyState === WebSocket.OPEN) {
+                try { s.send(JSON.stringify({ type: 'ping' })); } catch (_) {}
+              } else {
+                clearInterval(pingInterval);
+              }
+            }, 25000);
+
+            s.addEventListener('close', () => clearInterval(pingInterval));
+          } catch (e) {
+            console.error('WS connect error', e);
+            setTimeout(() => connect(), 3000);
+          }
+        }
+
+        connect();
+      }
+
+      // Update only the status text for a bot row without re-rendering
+      function updateStatus(id, status) {
+        const el = document.getElementById('status-' + id);
+        if (el) el.innerHTML = `Status: <b>${status}</b>`;
+      }
+
+      async function renderBots() {
         const root = document.getElementById('bots');
         root.innerHTML = 'Loading...';
+
+        // Close all existing WS connections when re-rendering
+        for (const [id, ws] of openSockets) {
+          try { ws.close(); } catch (_) {}
+        }
+        openSockets.clear();
+
         let bots;
         try {
           bots = await fetchBots();
         } catch (e) {
-          root.innerHTML = 'Failed to load bots. Set API URL above or check backend deployment.';
+          root.innerHTML = 'Failed to load bots. Set the API URL above or check your backend deployment.<br><small>' + e.message + '</small>';
           console.error(e);
           return;
         }
+
         root.innerHTML = '';
         bots.forEach(b => {
           const div = document.createElement('div');
           div.className = 'row';
           div.innerHTML = `
             <strong>${b.label}</strong> <code>${b.id}</code>
-            <span class="status">Status: <b>${b.status}</b></span>
-            <button data-act="spawn">Spawn</button>
-            <button data-act="stop">Stop</button>
+            <span class="status" id="status-${b.id}">Status: <b>${b.status}</b></span>
+            <button data-id="${b.id}" data-act="spawn">Spawn</button>
+            <button data-id="${b.id}" data-act="stop">Stop</button>
           `;
           const logs = document.createElement('div');
           logs.className = 'logs';
-          logs.textContent = '';
+          logs.id = 'logs-' + b.id;
           root.appendChild(div);
           root.appendChild(logs);
 
-          const API = getAPI();
-          const openWS = () => {
-            if (!API) return;
-            try {
-              const s = new WebSocket(wsURL(b.id));
-              s.onmessage = ev => {
-                try {
-                  const { line } = JSON.parse(ev.data);
-                  logs.textContent += line;
-                  logs.scrollTop = logs.scrollHeight;
-                } catch (_) {}
-              };
-              s.onclose = () => setTimeout(openWS, 2000);
-            } catch (e) {
-              console.error('WS error', e);
-            }
-          };
-          openWS();
+          // Open WebSocket for this bot's logs
+          openWS(b.id, logs);
 
+          // Handle spawn/stop buttons without re-rendering the entire page
           div.addEventListener('click', async (e) => {
-            const btn = e.target.closest('button');
+            const btn = e.target.closest('button[data-act]');
             if (!btn) return;
             const API = getAPI();
-            if (!API) return alert('API_URL not set');
+            if (!API) return alert('API URL not set');
+            const id = btn.dataset.id;
+            const act = btn.dataset.act;
             btn.disabled = true;
             try {
-              if (btn.dataset.act === 'spawn') {
-                await fetch(API + `/bots/${b.id}/spawn`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}) });
+              if (act === 'spawn') {
+                const res = await fetch(API + `/bots/${id}/spawn`, {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({})
+                });
+                const data = await res.json();
+                if (data.ok) {
+                  updateStatus(id, 'running');
+                } else {
+                  alert('Spawn failed: ' + data.error);
+                }
               } else {
-                await fetch(API + `/bots/${b.id}/stop`, { method: 'POST' });
+                await fetch(API + `/bots/${id}/stop`, { method: 'POST' });
+                updateStatus(id, 'stopped');
               }
             } catch (e) {
               alert('Request failed: ' + e.message);
             } finally {
               btn.disabled = false;
-              render();
             }
           });
         });
       }
-      render();
+
+      // Periodically refresh bot status (every 10s) without tearing down the WS connections
+      async function refreshStatuses() {
+        try {
+          const bots = await fetchBots();
+          bots.forEach(b => updateStatus(b.id, b.status));
+        } catch (_) {}
+      }
+      setInterval(refreshStatuses, 10000);
+
+      renderBots();
     </script>
   </body>
 </html>
